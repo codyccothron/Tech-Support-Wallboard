@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Team Wallboard (RTDB)</title>
+
   <style>
     :root{
       --bg:#ffffff; --fg:#111111; --muted:#667085; --card:#ffffff; --border:#e6e6e6;
@@ -183,7 +184,7 @@
 
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
-  import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+  import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
   import {
     getDatabase, ref, onValue, set, update, remove, onDisconnect, runTransaction
   } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
@@ -447,6 +448,7 @@
     name = (name || "").trim();
     if (!name) throw new Error("Username cannot be blank.");
     if (!connected) throw new Error("Not connected to Firebase yet. Try again in a second.");
+    if (!auth.currentUser) throw new Error("Not authenticated yet. If this persists, check Firebase Auth → Anonymous is enabled.");
 
     username = name;
     sessionId = uuid();
@@ -524,10 +526,40 @@
     if (!onlineAll?.[sessionId]) await setOnlineMarker();
   }
 
-  // ---- Subscriptions ----
-  onValue(onlineRootRef, (snap) => { onlineAll = snap.val() || {}; render(); });
-  onValue(presenceRootRef, (snap) => { presenceAll = snap.val() || {}; render(); },
-          (err) => setErr("board", "RTDB presence error:\n" + err.message));
+  // ---- Subscriptions (START ONLY AFTER AUTH) ----
+  let unsubOnline = null;
+  let unsubPresence = null;
+
+  function startBoardSubs(){
+    if (unsubOnline || unsubPresence) return;
+
+    unsubOnline = onValue(
+      onlineRootRef,
+      (snap) => { onlineAll = snap.val() || {}; render(); },
+      (err) => setErr("board", "RTDB online error:\n" + err.message)
+    );
+
+    unsubPresence = onValue(
+      presenceRootRef,
+      (snap) => { presenceAll = snap.val() || {}; render(); },
+      (err) => setErr("board", "RTDB presence error:\n" + err.message)
+    );
+  }
+
+  function stopBoardSubs(){
+    try { unsubOnline?.(); } catch {}
+    try { unsubPresence?.(); } catch {}
+    unsubOnline = null;
+    unsubPresence = null;
+    onlineAll = {};
+    presenceAll = {};
+    render();
+  }
+
+  onAuthStateChanged(auth, (user) => {
+    if (user) startBoardSubs();
+    else stopBoardSubs();
+  });
 
   // ---- UI wiring ----
   $("loginBtn").addEventListener("click", async () => {
@@ -545,11 +577,11 @@
     initTheme();
     setLoggedInUI(false);
 
-    // Auth (anonymous) — required if your rules require auth != null
+    // Auth early (so rules auth != null works on first load)
     try { await signInAnonymously(auth); }
     catch(e){ setErr("board", "Auth error:\n" + (e?.message || e)); }
 
-    // Start daily total subscription
+    // Start daily total subscription (allowed because auth exists now)
     currentDayKey = todayKey();
     subscribeTotalForDay(currentDayKey);
     render();
