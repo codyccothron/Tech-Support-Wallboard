@@ -4,6 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Team Wallboard (RTDB)</title>
+
+  <!-- prevent indexing -->
+  <meta name="robots" content="noindex,nofollow" />
+
   <style>
     :root{
       --bg:#ffffff; --fg:#111111; --muted:#667085; --card:#ffffff; --border:#e6e6e6;
@@ -71,8 +75,8 @@
       <div>
         <h1>Team Wallboard</h1>
         <div class="muted">
-          Live presence + timers (RTDB). Total calls is tracked per-day and auto-rolls over at midnight (local time).
-          Hard-expire after 9 hours.
+          Live presence + timers (RTDB). Total calls tracked per-day and rolls over at midnight (local time).
+          Includes a shared team passcode gate.
         </div>
       </div>
       <div class="spacer"></div>
@@ -83,13 +87,14 @@
       <!-- LEFT -->
       <div class="card">
         <div id="loginView">
-          <div class="label">Enter your username</div>
+          <div class="label">Log in</div>
           <div class="row" style="margin-top:8px;">
-            <input id="usernameInput" placeholder="e.g., Cody" style="flex:1; min-width:180px;" />
+            <input id="usernameInput" placeholder="Username (e.g., Cody)" style="flex:1; min-width:180px;" />
+            <input id="passcodeInput" placeholder="Team passcode" type="password" style="flex:1; min-width:180px;" />
             <button id="loginBtn">Log in</button>
           </div>
           <div class="divider"></div>
-          <div class="muted">On login you’ll automatically be set to <strong>Idle</strong>.</div>
+          <div class="muted">After login you’ll be set to <strong>Idle</strong>.</div>
           <div id="loginError" class="err"></div>
         </div>
 
@@ -99,6 +104,7 @@
               <div class="label">Logged in as</div>
               <div><strong id="meName"></strong></div>
               <div class="muted">Session: <span id="sessLabel" class="mono"></span></div>
+              <div class="muted">Auth: <span id="authLabel" class="mono">…</span></div>
             </div>
             <div class="spacer"></div>
             <button id="logoutBtn">Log out</button>
@@ -131,8 +137,6 @@
             </div>
           </div>
 
-          <div class="divider"></div>
-          <div class="muted">Hard-expire: <strong>9 hours</strong> from login (auto-logout).</div>
           <div id="appError" class="err"></div>
         </div>
       </div>
@@ -183,24 +187,28 @@
 
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
-  import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+  import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
   import {
     getDatabase, ref, onValue, set, update, remove, onDisconnect, runTransaction
   } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
 
   // ==========================
+  // SET YOUR TEAM PASSCODE
+  // ==========================
+  const TEAM_PASSCODE = "CHANGE_ME";
+
+  // ==========================
   // PASTE YOUR FIREBASE CONFIG
   // ==========================
   const firebaseConfig = {
-  apiKey: "AIzaSyDzJi92Ukqlb1pdDr1w3MaWjZ2Su3BKQL8",
-  authDomain: "tech-support-wallboard.firebaseapp.com",
-  databaseURL: "https://tech-support-wallboard-default-rtdb.firebaseio.com",
-  projectId: "tech-support-wallboard",
-  storageBucket: "tech-support-wallboard.firebasestorage.app",
-  messagingSenderId: "443626396580",
-  appId: "1:443626396580:web:3980550df6c6af3856bf31",
-  measurementId: "G-5B0L1XRDVL"
-};
+    apiKey: "PASTE",
+    authDomain: "PASTE",
+    projectId: "PASTE",
+    storageBucket: "PASTE",
+    messagingSenderId: "PASTE",
+    appId: "PASTE",
+    databaseURL: "https://YOUR-PROJECT-default-rtdb.firebaseio.com"
+  };
 
   const app = initializeApp(firebaseConfig);
   const auth = getAuth(app);
@@ -208,13 +216,11 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // ---- constants ----
   const UI_TICK_MS = 1000;
   const HEARTBEAT_MS = 30000;
-  const HARD_EXPIRE_MS = 9 * 60 * 60 * 1000;
 
   // ---- theme ----
-  const THEME_KEY = "wallboard_theme_rtdb_dayroll_v1";
+  const THEME_KEY = "wallboard_theme_rtdb_fixedauth_v1";
   function applyTheme(t){ document.documentElement.setAttribute("data-theme", t); localStorage.setItem(THEME_KEY, t); }
   function initTheme(){
     const saved = localStorage.getItem(THEME_KEY);
@@ -271,39 +277,73 @@
     $("loginView").classList.toggle("hidden", isIn);
     $("appView").classList.toggle("hidden", !isIn);
   }
-  function hardExpired(p){
-    return p?.loginAtMs && (Date.now() - p.loginAtMs) > HARD_EXPIRE_MS;
-  }
 
-  // ---- RTDB refs ----
+  // ---- RTDB refs (SESSION-ID based) ----
   const presenceRootRef = ref(db, "presence");
   const onlineRootRef   = ref(db, "online");
-  function myPresenceRef(sessionId){ return ref(db, `presence/${sessionId}`); }
-  function myOnlineRef(sessionId){ return ref(db, `online/${sessionId}`); }
-  function totalCallsRefForDay(dayKey){ return ref(db, `dailyStats/${dayKey}/totalCalls`); }
+  const totalCallsRefForDay = (dayKey) => ref(db, `dailyStats/${dayKey}/totalCalls`);
+  const myPresenceRef = (sid) => ref(db, `presence/${sid}`);
+  const myOnlineRef   = (sid) => ref(db, `online/${sid}`);
 
-  // ---- app state ----
+  // ---- state ----
   let connected = false;
-  let loggedIn = false;
+  let authed = false;   // becomes true when onAuthStateChanged says we have a user
   let sessionId = "";
   let username = "";
-  let myPresence = null;
+  let loggedIn = false;
 
-  let presenceAll = {}; // sessionId -> presence doc
-  let onlineAll = {};   // sessionId -> true
+  let presenceAll = {};
+  let onlineAll = {};
 
-  // Daily total state
+  // daily totals
   let currentDayKey = todayKey();
   let totalCallsToday = 0;
   let unsubscribeTotal = null;
 
-  // connected (helps explain delays)
+  // Subscribe to connection status
   onValue(ref(db, ".info/connected"), (snap) => { connected = (snap.val() === true); });
+
+  // AUTH STATE (critical: we use this to attach DB listeners only after auth exists)
+  onAuthStateChanged(auth, (user) => {
+    authed = !!user;
+    $("authLabel").textContent = user ? `uid=${user.uid}` : "NOT SIGNED IN";
+  });
+
+  function attachDbListeners(){
+    // presence
+    onValue(presenceRootRef,
+      (snap) => { presenceAll = snap.val() || {}; render(); },
+      (err) => setErr("board", "RTDB presence error:\n" + err.message)
+    );
+
+    // online
+    onValue(onlineRootRef,
+      (snap) => { onlineAll = snap.val() || {}; render(); },
+      (err) => setErr("board", "RTDB online error:\n" + err.message)
+    );
+  }
+
+  function subscribeTotalForDay(dayKey){
+    const r = totalCallsRefForDay(dayKey);
+    if (unsubscribeTotal) unsubscribeTotal();
+
+    unsubscribeTotal = onValue(r, (snap) => {
+      totalCallsToday = snap.val() || 0;
+      render();
+    }, (err) => setErr("board", "RTDB dailyStats error:\n" + err.message));
+
+    runTransaction(r, (cur) => (cur == null ? 0 : cur)).catch(()=>{});
+  }
+
+  async function incrementCallsForCurrentDay(){
+    const r = totalCallsRefForDay(currentDayKey);
+    await runTransaction(r, (cur) => (cur || 0) + 1);
+  }
 
   function onlineList(){
     const onlineIds = new Set(Object.keys(onlineAll || {}));
     return Object.entries(presenceAll || {})
-      .filter(([id, p]) => onlineIds.has(id) && p && !hardExpired(p))
+      .filter(([id, p]) => onlineIds.has(id) && p)
       .map(([id, p]) => ({ id, ...p }));
   }
 
@@ -326,39 +366,27 @@
   function render(){
     $("dayKeyLabel").textContent = currentDayKey;
 
-    // If logged in but my presence is missing from presenceAll, treat as logged out
-    if (loggedIn && sessionId && !presenceAll?.[sessionId]){
-      loggedIn = false;
-      sessionId = "";
-      username = "";
-      myPresence = null;
-      setLoggedInUI(false);
+    // left panel (if logged in)
+    const me = loggedIn && sessionId ? (presenceAll?.[sessionId] || null) : null;
+    if (loggedIn){
+      $("meName").textContent = username || "—";
+      $("sessLabel").textContent = sessionId || "—";
     }
+    if (me){
+      $("myState").textContent = me.state || "—";
+      highlight(me.state || "idle");
 
-    // Update myPresence from latest data
-    if (loggedIn && sessionId){
-      myPresence = presenceAll?.[sessionId] || myPresence;
-    }
-
-    // Left panel
-    if (loggedIn && myPresence){
-      $("meName").textContent = username;
-      $("sessLabel").textContent = sessionId;
-
-      $("myState").textContent = myPresence.state || "—";
-      highlight(myPresence.state || "idle");
-
-      const elapsed = myPresence.stateStartedAtMs ? Math.max(0, Date.now() - myPresence.stateStartedAtMs) : 0;
+      const elapsed = me.stateStartedAtMs ? Math.max(0, Date.now() - me.stateStartedAtMs) : 0;
       $("myStateTimer").textContent = fmtHMS(elapsed);
 
-      $("myCallCount").textContent = String(myPresence.callCount || 0);
-      const myCallTime = (myPresence.callMs || 0) + ((myPresence.state === "call") ? elapsed : 0);
+      $("myCallCount").textContent = String(me.callCount || 0);
+      const myCallTime = (me.callMs || 0) + ((me.state === "call") ? elapsed : 0);
       $("myCallTime").textContent = fmtHMS(myCallTime);
 
-      $("myUpdated").textContent = myPresence.updatedAtMs ? new Date(myPresence.updatedAtMs).toLocaleTimeString() : "—";
+      $("myUpdated").textContent = me.updatedAtMs ? new Date(me.updatedAtMs).toLocaleTimeString() : "—";
     }
 
-    // Board
+    // board
     const list = onlineList();
     const { counts, totalCallMs } = computeKPIs(list);
 
@@ -397,164 +425,143 @@
     }
   }
 
-  // ---- Daily total subscription with day rollover ----
-  function subscribeTotalForDay(dayKey){
-    const r = totalCallsRefForDay(dayKey);
+  // ---- login/logout/state ----
+  async function ensureAuthed(){
+    // Some browsers/users will hit DB before auth is fully ready.
+    // We sign in first, then attach DB listeners after we *confirm* auth state.
+    try {
+      await signInAnonymously(auth);
+    } catch (e) {
+      throw new Error("Anonymous auth failed. Check Firebase Authorized domains and Anonymous sign-in is enabled.\n" + (e?.message || e));
+    }
 
-    // Unsubscribe old listener
-    if (unsubscribeTotal) unsubscribeTotal();
+    // Wait briefly for auth state to become non-null
+    const start = Date.now();
+    while (!auth.currentUser && (Date.now() - start) < 5000) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    if (!auth.currentUser) throw new Error("Auth did not initialize. Check Authorized domains.");
 
-    unsubscribeTotal = onValue(r, (snap) => {
-      totalCallsToday = snap.val() || 0;
-      render();
-    }, (err) => setErr("board", "RTDB dailyStats error:\n" + err.message));
-
-    // Ensure node exists so KPI shows 0 without delay
-    runTransaction(r, (cur) => (cur == null ? 0 : cur)).catch(()=>{});
+    // Attach DB listeners only once
+    if (!window.__db_listeners_attached__) {
+      window.__db_listeners_attached__ = true;
+      attachDbListeners();
+    }
   }
 
-  async function incrementCallsForCurrentDay(){
-    const r = totalCallsRefForDay(currentDayKey);
-    await runTransaction(r, (cur) => (cur || 0) + 1);
-  }
-
-  // ---- Presence / online marker logic ----
-  async function writePresence(initialState, resetCounters){
-    const now = Date.now();
-    const payload = {
-      username,
-      state: initialState,
-      loginAtMs: now,
-      stateStartedAtMs: now,
-      updatedAtMs: now,
-      idleMs: resetCounters ? 0 : (myPresence?.idleMs || 0),
-      callMs: resetCounters ? 0 : (myPresence?.callMs || 0),
-      busyMs: resetCounters ? 0 : (myPresence?.busyMs || 0),
-      callCount: resetCounters ? 0 : (myPresence?.callCount || 0)
-    };
-
-    await set(myPresenceRef(sessionId), payload);
-    myPresence = payload;
-  }
-
-  async function setOnlineMarker(){
-    const markerRef = myOnlineRef(sessionId);
-    await set(markerRef, true);
-    await onDisconnect(markerRef).remove(); // tab close / network drop
-  }
-
-  async function loginFlow(name){
-    name = (name || "").trim();
+  async function loginFlow(){
+    const name = ($("usernameInput").value || "").trim();
+    const pass = ($("passcodeInput").value || "");
     if (!name) throw new Error("Username cannot be blank.");
+    if (pass !== TEAM_PASSCODE) throw new Error("Invalid team passcode.");
     if (!connected) throw new Error("Not connected to Firebase yet. Try again in a second.");
+
+    // Auth first (fixes coworker permission_denied)
+    await ensureAuthed();
 
     username = name;
     sessionId = uuid();
     loggedIn = true;
 
-    await writePresence("idle", true);
-    await setOnlineMarker();
+    const now = Date.now();
+    await set(myPresenceRef(sessionId), {
+      username,
+      state: "idle",
+      loginAtMs: now,
+      stateStartedAtMs: now,
+      updatedAtMs: now,
+      idleMs: 0,
+      callMs: 0,
+      busyMs: 0,
+      callCount: 0
+    });
 
+    await set(myOnlineRef(sessionId), true);
+    await onDisconnect(myOnlineRef(sessionId)).remove();
+
+    $("passcodeInput").value = "";
     setLoggedInUI(true);
     setErr("login", "");
     setErr("app", "");
+    render();
   }
 
   async function logoutFlow(){
-    if (sessionId){
-      try { await remove(myOnlineRef(sessionId)); } catch {}
-      // Keep presence record (do NOT delete)
-      try { await update(myPresenceRef(sessionId), { updatedAtMs: Date.now(), logoutAtMs: Date.now() }); } catch {}
-    }
+    try { if (sessionId) await remove(myOnlineRef(sessionId)); } catch {}
+    try { if (sessionId) await update(myPresenceRef(sessionId), { updatedAtMs: Date.now(), logoutAtMs: Date.now() }); } catch {}
     loggedIn = false;
     username = "";
     sessionId = "";
-    myPresence = null;
     setLoggedInUI(false);
     $("usernameInput").value = "";
-  }
-
-  async function heartbeat(){
-    if (!loggedIn || !sessionId || !myPresence) return;
-
-    if (hardExpired(myPresence)){
-      await logoutFlow();
-      return;
-    }
-
-    const now = Date.now();
-    await update(myPresenceRef(sessionId), { updatedAtMs: now });
-    myPresence.updatedAtMs = now;
-
-    // If our online marker got removed, recreate it (best-effort)
-    if (!onlineAll?.[sessionId]) {
-      await setOnlineMarker();
-    }
+    $("passcodeInput").value = "";
+    render();
   }
 
   async function setState(newState){
-    if (!loggedIn || !sessionId || !myPresence) throw new Error("Not logged in.");
-    if (hardExpired(myPresence)){
-      await logoutFlow();
-      return;
-    }
+    if (!loggedIn || !sessionId) throw new Error("Not logged in.");
+    const me = presenceAll?.[sessionId];
+    if (!me) throw new Error("Presence not found yet. Try again.");
 
     const now = Date.now();
-    const prev = myPresence.state;
-    const elapsed = Math.max(0, now - (myPresence.stateStartedAtMs || now));
+    const prev = me.state;
+    const elapsed = Math.max(0, now - (me.stateStartedAtMs || now));
 
-    const patch = {
-      state: newState,
-      stateStartedAtMs: now,
-      updatedAtMs: now
-    };
-
-    if (prev === "idle") patch.idleMs = (myPresence.idleMs || 0) + elapsed;
-    if (prev === "call") patch.callMs = (myPresence.callMs || 0) + elapsed;
-    if (prev === "busy") patch.busyMs = (myPresence.busyMs || 0) + elapsed;
+    const patch = { state: newState, stateStartedAtMs: now, updatedAtMs: now };
+    if (prev === "idle") patch.idleMs = (me.idleMs || 0) + elapsed;
+    if (prev === "call") patch.callMs = (me.callMs || 0) + elapsed;
+    if (prev === "busy") patch.busyMs = (me.busyMs || 0) + elapsed;
 
     if (newState === "call" && prev !== "call") {
-      patch.callCount = (myPresence.callCount || 0) + 1;
+      patch.callCount = (me.callCount || 0) + 1;
       await incrementCallsForCurrentDay();
     }
 
     await update(myPresenceRef(sessionId), patch);
-    myPresence = { ...myPresence, ...patch };
-
-    if (!onlineAll?.[sessionId]) await setOnlineMarker();
+    // best-effort keep online marker alive
+    if (!onlineAll?.[sessionId]) {
+      await set(myOnlineRef(sessionId), true);
+      await onDisconnect(myOnlineRef(sessionId)).remove();
+    }
   }
 
-  // ---- Subscriptions ----
-  onValue(onlineRootRef, (snap) => { onlineAll = snap.val() || {}; render(); });
-  onValue(presenceRootRef, (snap) => { presenceAll = snap.val() || {}; render(); },
-          (err) => setErr("board", "RTDB presence error:\n" + err.message));
+  async function heartbeat(){
+    if (!loggedIn || !sessionId) return;
+    try { await update(myPresenceRef(sessionId), { updatedAtMs: Date.now() }); } catch {}
+  }
 
   // ---- UI wiring ----
   $("loginBtn").addEventListener("click", async () => {
-    try { await loginFlow($("usernameInput").value); }
+    try { await loginFlow(); }
     catch(e){ setErr("login", e?.message || String(e)); }
   });
   $("logoutBtn").addEventListener("click", () => logoutFlow());
-
   $("btnIdle").addEventListener("click", async () => { try { await setState("idle"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
   $("btnCall").addEventListener("click", async () => { try { await setState("call"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
   $("btnBusy").addEventListener("click", async () => { try { await setState("busy"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
 
-  // ---- Boot ----
+  // ---- boot ----
   async function boot(){
     initTheme();
     setLoggedInUI(false);
 
-    // Auth (anonymous) — required if your rules require auth != null
-    try { await signInAnonymously(auth); }
-    catch(e){ setErr("board", "Auth error:\n" + (e?.message || e)); }
+    // IMPORTANT: Auth first, then listeners, then totals.
+    // This avoids permission_denied on coworkers (listeners won't run with auth==null).
+    try {
+      await ensureAuthed();
+      setErr("board", "");
+    } catch (e) {
+      // Still allow login UI to show, but the board will show the auth error until fixed
+      setErr("board", "Auth/bootstrap error:\n" + (e?.message || e));
+      return;
+    }
 
-    // Start daily total subscription
+    // daily totals subscribe after auth
     currentDayKey = todayKey();
     subscribeTotalForDay(currentDayKey);
     render();
 
-    // Rollover watcher (auto-switch at midnight)
+    // rollover watcher
     setInterval(() => {
       const k = todayKey();
       if (k !== currentDayKey){
