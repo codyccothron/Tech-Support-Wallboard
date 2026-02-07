@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Team Wallboard (RTDB Presence)</title>
+  <style>
+    :root{
+      --bg:#ffffff; --fg:#111111; --muted:#667085; --card:#ffffff; --border:#e6e6e6;
+      --btn:#ffffff; --btnfg:#111111; --shadow:0 2px 14px rgba(0,0,0,.08);
+      --accent:#2b6cff;
+      --idle:#00b45a; --call:#e63c3c; --busy:#f0be28;
+    }
+    [data-theme="dark"]{
+      --bg:#0b0d10; --fg:#e9eef6; --muted:#9aa6b2; --card:#12161c; --border:#222a34;
+      --btn:#151b23; --btnfg:#e9eef6; --shadow:0 2px 18px rgba(0,0,0,.55);
+      --accent:#6aa3ff;
+      --idle:#2dd47d; --call:#ff5d5d; --busy:#ffd166;
+    }
+    body{ margin:24px; font-family:system-ui, Arial, sans-serif; background:var(--bg); color:var(--fg); }
+    h1{ margin:0 0 6px; font-size:22px; }
+    .muted{ color:var(--muted); font-size:14px; }
+    .wrap{ max-width:1100px; }
+    .row{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .spacer{ flex:1; }
+    .grid{ display:grid; grid-template-columns:1fr; gap:14px; }
+    @media (min-width:980px){ .grid{ grid-template-columns:420px 1fr; } }
+    .card{ background:var(--card); border:1px solid var(--border); border-radius:18px; padding:16px; box-shadow:var(--shadow); }
+    .divider{ height:1px; background:var(--border); margin:12px 0; }
+    button{
+      padding:10px 14px; border-radius:12px; border:1px solid var(--border);
+      background:var(--btn); color:var(--btnfg); cursor:pointer; font-weight:800;
+    }
+    button:hover{ border-color:var(--accent); }
+    button.active{ border-color:var(--accent); outline:2px solid rgba(80,140,255,.25); }
+    input{
+      padding:10px 12px; border-radius:12px; border:1px solid var(--border);
+      background:var(--btn); color:var(--btnfg);
+    }
+    .mono{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-variant-numeric:tabular-nums; }
+    .label{ font-size:12px; color:var(--muted); font-weight:900; }
+    .err{ color:#ff6b6b; white-space:pre-wrap; margin-top:10px; }
+    .hidden{ display:none !important; }
+    .kpis{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+    @media (min-width:980px){ .kpis{ grid-template-columns:repeat(5,minmax(0,1fr)); } }
+    .tile{ border:1px solid var(--border); border-radius:16px; padding:12px; }
+    .value{ font-size:24px; font-weight:900; }
+    table{ width:100%; border-collapse:collapse; margin-top:10px; }
+    th,td{ padding:10px 8px; border-bottom:1px solid var(--border); text-align:left; }
+    th{ color:var(--muted); font-size:12px; font-weight:900; }
+    .pill{ display:inline-block; padding:4px 10px; border:1px solid var(--border); border-radius:999px; font-size:12px; font-weight:900; }
+    .pill-idle { background: rgba(0,180,90,.15); border-color: rgba(0,180,90,.55); }
+    .pill-call { background: rgba(230,60,60,.15); border-color: rgba(230,60,60,.55); }
+    .pill-busy { background: rgba(240,190,40,.18); border-color: rgba(240,190,40,.60); }
+    tr.row-idle { background: rgba(0,180,90,.06); }
+    tr.row-call { background: rgba(230,60,60,.06); }
+    tr.row-busy { background: rgba(240,190,40,.07); }
+    .btn-idle.active{ border-color: var(--idle); outline:2px solid rgba(0,180,90,.20); }
+    .btn-call.active{ border-color: var(--call); outline:2px solid rgba(230,60,60,.20); }
+    .btn-busy.active{ border-color: var(--busy); outline:2px solid rgba(240,190,40,.22); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <div>
+        <h1>Team Wallboard</h1>
+      </div>
+      <div class="spacer"></div>
+      <button id="themeBtn">Toggle theme</button>
+    </div>
+
+    <div class="grid" style="margin-top:14px;">
+      <div class="card">
+        <div id="loginView">
+          <div class="label">Enter your username</div>
+          <div class="row" style="margin-top:8px;">
+            <input id="usernameInput" placeholder="e.g., John - 1234" style="flex:1; min-width:180px;" />
+            <button id="loginBtn">Log in</button>
+          </div>
+          <div class="divider"></div>
+          <div class="muted">On login you’ll automatically be set to <strong>Idle</strong>.</div>
+          <div id="loginError" class="err"></div>
+        </div>
+
+        <div id="appView" class="hidden">
+          <div class="row">
+            <div>
+              <div class="label">Logged in as</div>
+              <div><strong id="meName"></strong></div>
+              <div class="muted">Session: <span id="sessLabel" class="mono"></span></div>
+            </div>
+            <div class="spacer"></div>
+            <button id="logoutBtn">Log out</button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="row">
+            <button id="btnIdle" class="btn-idle">Idle</button>
+            <button id="btnCall" class="btn-call">In a Call</button>
+            <button id="btnBusy" class="btn-busy">Busy</button>
+          </div>
+
+          <div style="margin-top:12px;">
+            <div><strong>My state:</strong> <span id="myState" class="mono">—</span></div>
+            <div><strong>Time in state:</strong> <span id="myStateTimer" class="mono">00:00:00</span></div>
+            <div class="muted">Last update: <span id="myUpdated" class="mono">—</span></div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="row">
+            <div class="tile" style="flex:1;">
+              <div class="label">My call count</div>
+              <div class="value mono" id="myCallCount">0</div>
+            </div>
+            <div class="tile" style="flex:1;">
+              <div class="label">My total call time</div>
+              <div class="value mono" id="myCallTime">00:00:00</div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="muted">Hard-expire: <strong>9 hours</strong> from login.</div>
+          <div id="appError" class="err"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpis">
+          <div class="tile"><div class="label">Active users</div><div class="value mono" id="kActive">0</div></div>
+          <div class="tile"><div class="label">Idle</div><div class="value mono" id="kIdle">0</div></div>
+          <div class="tile"><div class="label">In a Call</div><div class="value mono" id="kCall">0</div></div>
+          <div class="tile"><div class="label">Busy</div><div class="value mono" id="kBusy">0</div></div>
+          <div class="tile"><div class="label">Total calls</div><div class="value mono" id="kCalls">0</div></div>
+        </div>
+
+        <div class="row" style="margin-top:10px;">
+          <div class="muted">Last render: <span id="lastRender" class="mono">—</span></div>
+          <div class="spacer"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="row">
+          <div class="tile" style="flex:1;">
+            <div class="label">Total call time (active)</div>
+            <div class="value mono" id="kCallTime">00:00:00</div>
+          </div>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>State</th>
+              <th>Time in state</th>
+              <th>Call count</th>
+              <th>Call time</th>
+              <th>Last update</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+
+        <div id="boardError" class="err"></div>
+      </div>
+    </div>
+  </div>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
+  import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+  import {
+    getDatabase, ref, onValue, set, update, remove, onDisconnect
+  } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
+
+  // ==========================
+  // PASTE YOUR FIREBASE CONFIG
+  // ==========================
+  const firebaseConfig = {
+  apiKey: "AIzaSyDzJi92Ukqlb1pdDr1w3MaWjZ2Su3BKQL8",
+  authDomain: "tech-support-wallboard.firebaseapp.com",
+  databaseURL: "https://tech-support-wallboard-default-rtdb.firebaseio.com",
+  projectId: "tech-support-wallboard",
+  storageBucket: "tech-support-wallboard.firebasestorage.app",
+  messagingSenderId: "443626396580",
+  appId: "1:443626396580:web:3980550df6c6af3856bf31",
+  measurementId: "G-5B0L1XRDVL"
+};
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getDatabase(app);
+
+  const $ = (id) => document.getElementById(id);
+
+  // constants
+  const UI_TICK_MS = 1000;
+  const HEARTBEAT_MS = 30000;
+  const HARD_EXPIRE_MS = 9 * 60 * 60 * 1000;
+
+  // theme
+  const THEME_KEY = "wallboard_theme_rtdb_v2";
+  function applyTheme(t){ document.documentElement.setAttribute("data-theme", t); localStorage.setItem(THEME_KEY, t); }
+  function initTheme(){
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved) return applyTheme(saved);
+    const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+    applyTheme(prefersDark ? "dark" : "light");
+  }
+  $("themeBtn").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    applyTheme(cur === "dark" ? "light" : "dark");
+  });
+
+  // helpers
+  function uuid(){
+    if (crypto?.randomUUID) return crypto.randomUUID();
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+      const r = (Math.random()*16)|0;
+      const v = c==="x"? r : (r&0x3)|0x8;
+      return v.toString(16);
+    });
+  }
+  function fmtHMS(ms){
+    ms = Math.max(0, ms|0);
+    const s = Math.floor(ms/1000);
+    const hh = String(Math.floor(s/3600)).padStart(2,"0");
+    const mm = String(Math.floor((s%3600)/60)).padStart(2,"0");
+    const ss = String(s%60).padStart(2,"0");
+    return `${hh}:${mm}:${ss}`;
+  }
+  function labelState(s){ return s==="idle"?"Idle":s==="call"?"In a Call":s==="busy"?"Busy":(s||"—"); }
+  function pillClass(state){ return state==="idle"?"pill-idle":state==="call"?"pill-call":state==="busy"?"pill-busy":""; }
+  function rowClass(state){ return state==="idle"?"row-idle":state==="call"?"row-call":state==="busy"?"row-busy":""; }
+  function escapeHtml(str){
+    return String(str).replace(/[&<>"']/g, (m) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;" }[m]));
+  }
+  function highlight(state){
+    for (const id of ["btnIdle","btnCall","btnBusy"]) $(id).classList.remove("active");
+    const map = { idle:"btnIdle", call:"btnCall", busy:"btnBusy" };
+    $(map[state])?.classList.add("active");
+  }
+  function setErr(where, msg){
+    if (where === "login") $("loginError").textContent = msg || "";
+    if (where === "app") $("appError").textContent = msg || "";
+    if (where === "board") $("boardError").textContent = msg || "";
+  }
+
+  // app state
+  let sessionId = "";
+  let username = "";
+  let loggedIn = false;
+  let allUsers = {};     // sessionId -> presence
+  let myPresence = null; // presence object
+  let connected = false;
+
+  const connectedRef = ref(db, ".info/connected");
+
+  function setLoggedInUI(isIn){
+    $("loginView").classList.toggle("hidden", isIn);
+    $("appView").classList.toggle("hidden", !isIn);
+  }
+
+  function hardExpired(p){
+    return p?.loginAtMs && (Date.now() - p.loginAtMs) > HARD_EXPIRE_MS;
+  }
+
+  function activeList(){
+    return Object.entries(allUsers || {})
+      .map(([id, p]) => ({ id, ...p }))
+      .filter(p => p && !hardExpired(p));
+  }
+
+  function computeKPIs(list){
+    const counts = { idle:0, call:0, busy:0 };
+    let totalCalls = 0;
+    let totalCallMs = 0;
+    for (const r of list){
+      if (r.state === "idle") counts.idle++;
+      else if (r.state === "call") counts.call++;
+      else if (r.state === "busy") counts.busy++;
+      totalCalls += (r.callCount || 0);
+      const base = r.callMs || 0;
+      const extra = (r.state === "call") ? Math.max(0, Date.now() - (r.stateStartedAtMs || Date.now())) : 0;
+      totalCallMs += (base + extra);
+    }
+    return { counts, totalCalls, totalCallMs };
+  }
+
+  function render(){
+    if (loggedIn && myPresence){
+      $("meName").textContent = username;
+      $("sessLabel").textContent = sessionId;
+
+      $("myState").textContent = myPresence.state || "—";
+      highlight(myPresence.state || "idle");
+
+      const elapsed = myPresence.stateStartedAtMs ? Math.max(0, Date.now() - myPresence.stateStartedAtMs) : 0;
+      $("myStateTimer").textContent = fmtHMS(elapsed);
+
+      $("myCallCount").textContent = String(myPresence.callCount || 0);
+      const myCallTime = (myPresence.callMs || 0) + ((myPresence.state === "call") ? elapsed : 0);
+      $("myCallTime").textContent = fmtHMS(myCallTime);
+
+      $("myUpdated").textContent = myPresence.updatedAtMs ? new Date(myPresence.updatedAtMs).toLocaleTimeString() : "—";
+    }
+
+    const list = activeList();
+    const { counts, totalCalls, totalCallMs } = computeKPIs(list);
+
+    $("kActive").textContent = String(list.length);
+    $("kIdle").textContent = String(counts.idle);
+    $("kCall").textContent = String(counts.call);
+    $("kBusy").textContent = String(counts.busy);
+    $("kCalls").textContent = String(totalCalls);
+    $("kCallTime").textContent = fmtHMS(totalCallMs);
+    $("lastRender").textContent = new Date().toLocaleTimeString();
+
+    const order = { call:0, busy:1, idle:2 };
+    list.sort((a,b) => {
+      const oa = order[a.state] ?? 9;
+      const ob = order[b.state] ?? 9;
+      if (oa !== ob) return oa - ob;
+      return (a.username||"").localeCompare(b.username||"");
+    });
+
+    const tbody = $("rows");
+    tbody.innerHTML = "";
+    for (const r of list){
+      const tInState = Math.max(0, Date.now() - (r.stateStartedAtMs || Date.now()));
+      const callTime = (r.callMs||0) + (r.state === "call" ? tInState : 0);
+      const tr = document.createElement("tr");
+      tr.className = rowClass(r.state);
+      tr.innerHTML = `
+        <td><strong>${escapeHtml(r.username||"")}</strong></td>
+        <td><span class="pill ${pillClass(r.state)}">${labelState(r.state)}</span></td>
+        <td class="mono">${fmtHMS(tInState)}</td>
+        <td class="mono">${r.callCount||0}</td>
+        <td class="mono">${fmtHMS(callTime)}</td>
+        <td class="mono">${r.updatedAtMs ? new Date(r.updatedAtMs).toLocaleTimeString() : "—"}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function ensureOnDisconnect(myRef){
+    // Only register onDisconnect when connected is true (critical!)
+    if (!connected) return;
+    await onDisconnect(myRef).remove();
+  }
+
+  async function writePresence(initialState, resetCounters){
+    const now = Date.now();
+    const payload = {
+      username,
+      state: initialState,
+      loginAtMs: now,
+      stateStartedAtMs: now,
+      updatedAtMs: now,
+      idleMs: resetCounters ? 0 : (myPresence?.idleMs || 0),
+      callMs: resetCounters ? 0 : (myPresence?.callMs || 0),
+      busyMs: resetCounters ? 0 : (myPresence?.busyMs || 0),
+      callCount: resetCounters ? 0 : (myPresence?.callCount || 0)
+    };
+
+    const myRef = ref(db, `presence/${sessionId}`);
+    await set(myRef, payload);
+    await ensureOnDisconnect(myRef);
+
+    myPresence = payload;
+  }
+
+  async function loginFlow(name){
+    name = (name || "").trim();
+    if (!name) throw new Error("Username cannot be blank.");
+    if (!connected) throw new Error("Not connected to Firebase yet. Try again in 1–2 seconds.");
+
+    username = name;
+    sessionId = uuid(); // unique per login (prevents duplicates from old sessions)
+    loggedIn = true;
+
+    await writePresence("idle", true);
+
+    setLoggedInUI(true);
+    setErr("login", "");
+    setErr("app", "");
+  }
+
+  async function logoutFlow(){
+    if (sessionId){
+      try { await remove(ref(db, `presence/${sessionId}`)); } catch {}
+    }
+    loggedIn = false;
+    username = "";
+    sessionId = "";
+    myPresence = null;
+    setLoggedInUI(false);
+    $("usernameInput").value = "";
+  }
+
+  async function heartbeat(){
+    if (!loggedIn || !sessionId || !myPresence) return;
+
+    if (hardExpired(myPresence)){
+      await logoutFlow();
+      return;
+    }
+    const now = Date.now();
+    await update(ref(db, `presence/${sessionId}`), { updatedAtMs: now });
+    myPresence.updatedAtMs = now;
+  }
+
+  async function setState(newState){
+    if (!loggedIn || !sessionId || !myPresence) throw new Error("Not logged in.");
+    if (hardExpired(myPresence)){
+      await logoutFlow();
+      return;
+    }
+
+    const now = Date.now();
+    const prev = myPresence.state;
+    const elapsed = Math.max(0, now - (myPresence.stateStartedAtMs || now));
+
+    const patch = {
+      state: newState,
+      stateStartedAtMs: now,
+      updatedAtMs: now
+    };
+    if (prev === "idle") patch.idleMs = (myPresence.idleMs || 0) + elapsed;
+    if (prev === "call") patch.callMs = (myPresence.callMs || 0) + elapsed;
+    if (prev === "busy") patch.busyMs = (myPresence.busyMs || 0) + elapsed;
+    if (newState === "call") patch.callCount = (myPresence.callCount || 0) + 1;
+
+    await update(ref(db, `presence/${sessionId}`), patch);
+    myPresence = { ...myPresence, ...patch };
+  }
+
+  // UI wiring
+  $("loginBtn").addEventListener("click", async () => {
+    try { await loginFlow($("usernameInput").value); }
+    catch(e){ setErr("login", e?.message || String(e)); }
+  });
+  $("logoutBtn").addEventListener("click", () => logoutFlow());
+
+  $("btnIdle").addEventListener("click", async () => { try { await setState("idle"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
+  $("btnCall").addEventListener("click", async () => { try { await setState("call"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
+  $("btnBusy").addEventListener("click", async () => { try { await setState("busy"); setErr("app",""); } catch(e){ setErr("app", e.message); }});
+
+  async function boot(){
+    initTheme();
+    setLoggedInUI(false);
+
+    // auth (not strictly required for this open rules demo, but fine to keep)
+    await signInAnonymously(auth);
+
+    // connected state (critical for onDisconnect reliability)
+    onValue(connectedRef, (snap) => { connected = (snap.val() === true); });
+
+    // presence subscription
+    onValue(ref(db, "presence"), (snap) => {
+      allUsers = snap.val() || {};
+      myPresence = (loggedIn && sessionId) ? (allUsers[sessionId] || null) : null;
+
+      // If our node is gone (disconnect cleanup ran), reflect logged out UI
+      if (loggedIn && !myPresence){
+        loggedIn = false;
+        username = "";
+        sessionId = "";
+        setLoggedInUI(false);
+      }
+
+      render();
+    }, (err) => setErr("board", "RTDB error:\n" + err.message));
+
+    setInterval(() => heartbeat().catch(()=>{}), HEARTBEAT_MS);
+    setInterval(() => render(), UI_TICK_MS);
+  }
+
+  boot();
+</script>
+</body>
+</html>
