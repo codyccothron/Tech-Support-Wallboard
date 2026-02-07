@@ -71,7 +71,7 @@
       <div>
         <h1>Team Wallboard</h1>
         <div class="muted">
-          Live presence + timers (RTDB). Total calls persists while anyone is online; resets when last user leaves.
+          Live presence + timers (RTDB). Total calls is tracked per-day and auto-rolls over at midnight (local time).
           Hard-expire after 9 hours.
         </div>
       </div>
@@ -148,8 +148,9 @@
         </div>
 
         <div class="row" style="margin-top:10px;">
-          <div class="muted">Last render: <span id="lastRender" class="mono">—</span></div>
+          <div class="muted">Day key: <span id="dayKeyLabel" class="mono">—</span></div>
           <div class="spacer"></div>
+          <div class="muted">Last render: <span id="lastRender" class="mono">—</span></div>
         </div>
 
         <div class="divider"></div>
@@ -213,7 +214,7 @@
   const HARD_EXPIRE_MS = 9 * 60 * 60 * 1000;
 
   // ---- theme ----
-  const THEME_KEY = "wallboard_theme_rtdb_full_v1";
+  const THEME_KEY = "wallboard_theme_rtdb_dayroll_v1";
   function applyTheme(t){ document.documentElement.setAttribute("data-theme", t); localStorage.setItem(THEME_KEY, t); }
   function initTheme(){
     const saved = localStorage.getItem(THEME_KEY);
@@ -270,13 +271,16 @@
     $("loginView").classList.toggle("hidden", isIn);
     $("appView").classList.toggle("hidden", !isIn);
   }
+  function hardExpired(p){
+    return p?.loginAtMs && (Date.now() - p.loginAtMs) > HARD_EXPIRE_MS;
+  }
 
   // ---- RTDB refs ----
   const presenceRootRef = ref(db, "presence");
   const onlineRootRef   = ref(db, "online");
   function myPresenceRef(sessionId){ return ref(db, `presence/${sessionId}`); }
   function myOnlineRef(sessionId){ return ref(db, `online/${sessionId}`); }
-  function totalCallsRefForToday(){ return ref(db, `dailyStats/${todayKey()}/totalCalls`); }
+  function totalCallsRefForDay(dayKey){ return ref(db, `dailyStats/${dayKey}/totalCalls`); }
 
   // ---- app state ----
   let connected = false;
@@ -287,18 +291,17 @@
 
   let presenceAll = {}; // sessionId -> presence doc
   let onlineAll = {};   // sessionId -> true
+
+  // Daily total state
+  let currentDayKey = todayKey();
   let totalCallsToday = 0;
+  let unsubscribeTotal = null;
 
   // connected (helps explain delays)
   onValue(ref(db, ".info/connected"), (snap) => { connected = (snap.val() === true); });
 
-  function hardExpired(p){
-    return p?.loginAtMs && (Date.now() - p.loginAtMs) > HARD_EXPIRE_MS;
-  }
-
   function onlineList(){
     const onlineIds = new Set(Object.keys(onlineAll || {}));
-    // Show only users who are online AND not hard-expired
     return Object.entries(presenceAll || {})
       .filter(([id, p]) => onlineIds.has(id) && p && !hardExpired(p))
       .map(([id, p]) => ({ id, ...p }));
@@ -321,6 +324,8 @@
   }
 
   function render(){
+    $("dayKeyLabel").textContent = currentDayKey;
+
     // If logged in but my presence is missing from presenceAll, treat as logged out
     if (loggedIn && sessionId && !presenceAll?.[sessionId]){
       loggedIn = false;
@@ -392,6 +397,28 @@
     }
   }
 
+  // ---- Daily total subscription with day rollover ----
+  function subscribeTotalForDay(dayKey){
+    const r = totalCallsRefForDay(dayKey);
+
+    // Unsubscribe old listener
+    if (unsubscribeTotal) unsubscribeTotal();
+
+    unsubscribeTotal = onValue(r, (snap) => {
+      totalCallsToday = snap.val() || 0;
+      render();
+    }, (err) => setErr("board", "RTDB dailyStats error:\n" + err.message));
+
+    // Ensure node exists so KPI shows 0 without delay
+    runTransaction(r, (cur) => (cur == null ? 0 : cur)).catch(()=>{});
+  }
+
+  async function incrementCallsForCurrentDay(){
+    const r = totalCallsRefForDay(currentDayKey);
+    await runTransaction(r, (cur) => (cur || 0) + 1);
+  }
+
+  // ---- Presence / online marker logic ----
   async function writePresence(initialState, resetCounters){
     const now = Date.now();
     const payload = {
@@ -413,9 +440,7 @@
   async function setOnlineMarker(){
     const markerRef = myOnlineRef(sessionId);
     await set(markerRef, true);
-
-    // Critical: remove marker on disconnect (tab close / network loss)
-    await onDisconnect(markerRef).remove();
+    await onDisconnect(markerRef).remove(); // tab close / network drop
   }
 
   async function loginFlow(name){
@@ -427,14 +452,8 @@
     sessionId = uuid();
     loggedIn = true;
 
-    // Create presence (Idle)
     await writePresence("idle", true);
-
-    // Mark online and auto-remove on disconnect
     await setOnlineMarker();
-
-    // Ensure today's counter exists (optional)
-    await runTransaction(totalCallsRefForToday(), (cur) => (cur == null ? 0 : cur));
 
     setLoggedInUI(true);
     setErr("login", "");
@@ -444,7 +463,7 @@
   async function logoutFlow(){
     if (sessionId){
       try { await remove(myOnlineRef(sessionId)); } catch {}
-      // Keep presence record (do NOT delete) per your request
+      // Keep presence record (do NOT delete)
       try { await update(myPresenceRef(sessionId), { updatedAtMs: Date.now(), logoutAtMs: Date.now() }); } catch {}
     }
     loggedIn = false;
@@ -458,7 +477,6 @@
   async function heartbeat(){
     if (!loggedIn || !sessionId || !myPresence) return;
 
-    // hard-expire after 9 hours
     if (hardExpired(myPresence)){
       await logoutFlow();
       return;
@@ -468,19 +486,14 @@
     await update(myPresenceRef(sessionId), { updatedAtMs: now });
     myPresence.updatedAtMs = now;
 
-    // If our online marker got removed somehow, recreate it (best-effort)
+    // If our online marker got removed, recreate it (best-effort)
     if (!onlineAll?.[sessionId]) {
       await setOnlineMarker();
     }
   }
 
-  async function incrementTodayCalls(){
-    await runTransaction(totalCallsRefForToday(), (cur) => (cur || 0) + 1);
-  }
-
   async function setState(newState){
     if (!loggedIn || !sessionId || !myPresence) throw new Error("Not logged in.");
-
     if (hardExpired(myPresence)){
       await logoutFlow();
       return;
@@ -500,49 +513,21 @@
     if (prev === "call") patch.callMs = (myPresence.callMs || 0) + elapsed;
     if (prev === "busy") patch.busyMs = (myPresence.busyMs || 0) + elapsed;
 
-    // Increment per-user callCount AND today's total only when entering call state
     if (newState === "call" && prev !== "call") {
       patch.callCount = (myPresence.callCount || 0) + 1;
-      await incrementTodayCalls();
+      await incrementCallsForCurrentDay();
     }
 
     await update(myPresenceRef(sessionId), patch);
     myPresence = { ...myPresence, ...patch };
 
-    // Ensure online marker exists
     if (!onlineAll?.[sessionId]) await setOnlineMarker();
   }
 
-  // ---- Reset daily total when last user leaves ----
-  let lastOnlineCount = null;
-  onValue(onlineRootRef, async (snap) => {
-    onlineAll = snap.val() || {};
-    const count = Object.keys(onlineAll).length;
-
-    // When transitions to 0, reset today's total calls to 0
-    // (Guard with lastOnlineCount so it only fires on transitions)
-    if (lastOnlineCount !== null && lastOnlineCount > 0 && count === 0) {
-      try { await set(totalCallsRefForToday(), 0); } catch {}
-    }
-    lastOnlineCount = count;
-
-    render();
-  });
-
-  // ---- Subscribe to presence ----
-  onValue(presenceRootRef, (snap) => {
-    presenceAll = snap.val() || {};
-    render();
-  }, (err) => setErr("board", "RTDB presence error:\n" + err.message));
-
-  // ---- Subscribe to today's total calls ----
-  function subscribeTodayTotal(){
-    const refTotal = totalCallsRefForToday();
-    onValue(refTotal, (snap) => {
-      totalCallsToday = snap.val() || 0;
-      render();
-    }, (err) => setErr("board", "RTDB dailyStats error:\n" + err.message));
-  }
+  // ---- Subscriptions ----
+  onValue(onlineRootRef, (snap) => { onlineAll = snap.val() || {}; render(); });
+  onValue(presenceRootRef, (snap) => { presenceAll = snap.val() || {}; render(); },
+          (err) => setErr("board", "RTDB presence error:\n" + err.message));
 
   // ---- UI wiring ----
   $("loginBtn").addEventListener("click", async () => {
@@ -561,12 +546,24 @@
     setLoggedInUI(false);
 
     // Auth (anonymous) — required if your rules require auth != null
-    try { await signInAnonymously(auth); } catch(e){ setErr("board", "Auth error:\n" + (e?.message || e)); }
+    try { await signInAnonymously(auth); }
+    catch(e){ setErr("board", "Auth error:\n" + (e?.message || e)); }
 
-    // Subscribe to today's total calls
-    subscribeTodayTotal();
+    // Start daily total subscription
+    currentDayKey = todayKey();
+    subscribeTotalForDay(currentDayKey);
+    render();
 
-    // Heartbeat + smooth UI
+    // Rollover watcher (auto-switch at midnight)
+    setInterval(() => {
+      const k = todayKey();
+      if (k !== currentDayKey){
+        currentDayKey = k;
+        subscribeTotalForDay(currentDayKey);
+        render();
+      }
+    }, 60_000);
+
     setInterval(() => heartbeat().catch(()=>{}), HEARTBEAT_MS);
     setInterval(() => render(), UI_TICK_MS);
   }
